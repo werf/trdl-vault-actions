@@ -123,7 +123,7 @@ export class TrdlClient {
                 }
 
                 if (requestMayHaveReachedServer(e)) {
-                    throw new NonRetryableError(`${path} request got no response (${e}): the task may have been created, check the task list in Vault before running the operation again`)
+                    throw new NonRetryableError(`${path} request may have reached Vault without a usable response (${e}): the task may have been created, check the task list in Vault before running the operation again`)
                 }
 
                 throw e
@@ -138,22 +138,23 @@ export class TrdlClient {
 
         while (true) {
             try {
-                const requestOptions = await this.prepareVaultRequestOptions()
-                const task = (await this.vaultClient.read(`${projectName}/task/${taskID}`, requestOptions)).data
+                const task = (await this.vaultClient.read(`${projectName}/task/${taskID}`, await this.prepareVaultRequestOptions())).data
 
                 if (task.status != "QUEUED") {
-                    cursor = await this.printTaskLog(projectName, taskID, cursor, taskLogger, requestOptions)
+                    cursor = await this.printTaskLog(projectName, taskID, cursor, taskLogger)
                 }
 
                 switch (task.status) {
                     case "SUCCEEDED":
                         return
                     case "FAILED":
+                        throw new TaskFinishedError(`trdl task ${taskID} has failed: ${task.reason}`)
                     case "CANCELED":
-                        throw new TaskFinishedError(`trdl task ${taskID} has ${task.status == "FAILED" ? "failed" : "been canceled"}: ${task.reason}`)
+                        // Someone stopped the task on purpose: do not start it again.
+                        throw new NonRetryableError(`trdl task ${taskID} has been canceled: ${task.reason}`)
                 }
             } catch (e) {
-                if (e instanceof TaskFinishedError || !this.retry || Date.now() >= deadline) {
+                if (e instanceof TaskFinishedError || e instanceof NonRetryableError || !this.retry || Date.now() >= deadline) {
                     throw e
                 }
 
@@ -166,9 +167,9 @@ export class TrdlClient {
         }
     }
 
-    private async printTaskLog(projectName: string, taskID: string, cursor: number, taskLogger: TaskLogger, requestOptions?: NodeVault.Option): Promise<number> {
+    private async printTaskLog(projectName: string, taskID: string, cursor: number, taskLogger: TaskLogger): Promise<number> {
         // node-vault no longer forwards the request-style qs option, so the query goes into the path.
-        var resp = await this.vaultClient.read(`${projectName}/task/${taskID}/log?limit=1000000000&offset=${cursor}`, requestOptions)
+        var resp = await this.vaultClient.read(`${projectName}/task/${taskID}/log?limit=1000000000&offset=${cursor}`, await this.prepareVaultRequestOptions())
 
         if (resp.data.result.length == 0) {
             return cursor
@@ -188,10 +189,11 @@ export class TrdlClient {
     }
 }
 
-// A request that got an HTTP response, or never connected, did not create anything on the server.
+// An error response from Vault itself, or a refused connection, means nothing was created. A lost response or a
+// gateway error may come after Vault has already accepted the request.
 function requestMayHaveReachedServer(e: any): boolean {
     if (e.response != null) {
-        return false
+        return [502, 504].includes(e.response.statusCode)
     }
 
     return !["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"].includes(e.code)

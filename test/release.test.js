@@ -39,6 +39,8 @@ function startVault(scenario) {
     }
     let statusRequests = 0
     let logRequests = 0
+    let tokens = 0
+    const usedTokens = new Set()
 
     return startServer((req, res) => {
         const url = new URL(req.url, "http://vault")
@@ -48,15 +50,22 @@ function startVault(scenario) {
                 res.writeHead(307, { Location: sc.loginRedirect })
                 return res.end()
             }
-            return reply(res, 200, { auth: { client_token: "client-token" } })
+            return reply(res, 200, { auth: { client_token: `client-token-${++tokens}` } })
         }
+
+        // AppRole tokens may be limited to a single use.
+        const token = req.headers["x-vault-token"]
+        if (sc.singleUseTokens && (!token || usedTokens.has(token))) {
+            return reply(res, 403, { errors: ["permission denied"] })
+        }
+        usedTokens.add(token)
 
         if (url.pathname == "/v1/proj/release") {
             if (sc.dropCreate) {
                 return req.socket.destroy()
             }
-            if (sc.createError) {
-                return reply(res, 500, { errors: ["internal error"] })
+            if (sc.createStatus) {
+                return reply(res, sc.createStatus, { errors: ["internal error"] })
             }
             return reply(res, 200, { data: { task_uuid: "task-1" } })
         }
@@ -166,10 +175,48 @@ test("does not follow redirects with the AppRole secret", { timeout: 30000 }, as
 })
 
 test("stops retrying after maxDelay seconds", { timeout: 30000 }, async () => {
-    const vault = await startVault({ createError: true })
+    const vault = await startVault({ createStatus: 500 })
     const result = await runRelease(vault.url, { INPUT_RETRY: "true", INPUT_MAXDELAY: "1" })
     vault.close()
 
     assert.equal(result.code, 1, result.stdout)
     assert.match(result.stdout, /exceeded maximum retry duration of 1 seconds/)
+})
+
+test("fails when the task has failed", { timeout: 30000 }, async () => {
+    const vault = await startVault({ statuses: ["RUNNING", "FAILED"] })
+    const result = await runRelease(vault.url)
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /trdl task task-1 has failed: task reason/)
+})
+
+test("does not start a canceled task again when retry is enabled", { timeout: 30000 }, async () => {
+    const vault = await startVault({ statuses: ["RUNNING", "CANCELED"] })
+    const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
+})
+
+test("does not create the task again after a gateway timeout", { timeout: 30000 }, async () => {
+    const vault = await startVault({ createStatus: 504 })
+    const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /the task may have been created/)
+    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
+})
+
+test("logs in with AppRole before every request", { timeout: 30000 }, async () => {
+    const vault = await startVault({ singleUseTokens: true })
+    const result = await runRelease(vault.url)
+    vault.close()
+
+    assert.equal(result.code, 0, result.stdout)
+    const logins = vault.requests.filter((r) => r.url == "/v1/auth/approle/login").length
+    assert.equal(logins, vault.requests.length - logins)
 })
