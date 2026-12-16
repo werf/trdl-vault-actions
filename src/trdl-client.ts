@@ -242,7 +242,8 @@ export class TrdlClient {
             // console.log(`[DEBUG] cursor before request = ${cursor}`)
 
             // TODO: Server should give line-by-line logs output, instead of byte-based. Log lines are never written partially as arbitrary bytes-stream.
-            var resp = await this.vaultClient.read(`${projectName}/task/${taskID}/log`, await this.prepareVaultRequestOptions({ qs: { limit: 1000000000, offset: cursor } }))
+            // node-vault no longer forwards the request-style qs option, so the query goes into the path.
+            var resp = await this.vaultClient.read(`${projectName}/task/${taskID}/log?limit=1000000000&offset=${cursor}`, await this.prepareVaultRequestOptions())
             // taskLogger(taskID, `[DEBUG] trdl task ${taskID} logs chunk:\n${util.inspect(resp)}`)
 
             if (resp.data.result.length > 0) {
