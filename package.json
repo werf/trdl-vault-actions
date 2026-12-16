@@ -22,13 +22,12 @@
   },
   "homepage": "https://github.com/werf/trdl-vault-actions#readme",
   "dependencies": {
-    "@actions/core": "^1.4.0",
-    "@actions/github": "^5.0.0",
-    "node-vault": "^0.9.22"
+    "@actions/core": "^2.0.3",
+    "node-vault": "^0.13.0"
   },
   "devDependencies": {
     "@types/node": "^16.4.7",
-    "@zeit/ncc": "^0.22.3",
+    "@vercel/ncc": "^0.45.1",
     "typescript": "^4.3.5"
   }
 }
