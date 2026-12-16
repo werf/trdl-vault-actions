@@ -41411,7 +41411,7 @@ function getActionTrdlClientOptions() {
     opts = {
         vaultAddr: core.getInput('vault-addr', { required: true }),
         retry: core.getInput('retry', { required: false }) === 'true',
-        maxDelay: parseInt(core.getInput('max-delay', { required: false })) || 21600
+        maxDelay: parseInt(core.getInput('maxDelay', { required: false })) || 21600
     };
     var vaultToken = core.getInput('vault-token');
     if (vaultToken != "") {
@@ -41420,7 +41420,7 @@ function getActionTrdlClientOptions() {
     var authMethod = core.getInput('vault-auth-method');
     if (authMethod != "") {
         if (opts.vaultToken != null) {
-            throw `unable to use vault-token and non empty vault-auth-method at the same time`;
+            throw new Error(`unable to use vault-token and non empty vault-auth-method at the same time`);
         }
         switch (authMethod) {
             case "approle":
@@ -41430,7 +41430,7 @@ function getActionTrdlClientOptions() {
                 };
                 break;
             default:
-                throw `unsupported vault-auth-method "${authMethod}", expected "approle" or empty field`;
+                throw new Error(`unsupported vault-auth-method "${authMethod}", expected "approle" or empty field`);
         }
     }
     return opts;
@@ -41513,17 +41513,24 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
         step((generator = generator.apply(thisArg, _arguments || [])).next());
     });
 };
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.TrdlClient = void 0;
 const NodeVault = __nccwpck_require__(8096);
 const os = __nccwpck_require__(857);
-function newOperationContext() {
-    return {
-        contextCancelled: false,
-        watchTaskLogsActive: false,
-        watchTaskStatusActive: false,
-        trdlTaskStatus: null,
-    };
+const axios_1 = __importDefault(__nccwpck_require__(7269));
+// node-vault builds its axios instance from axios.defaults when the client is created. Following a redirect would
+// resend the AppRole secret_id and X-Vault-Token to whatever address the Location header names.
+axios_1.default.defaults.maxRedirects = 0;
+const requestTimeoutMs = 60000;
+const pollIntervalMs = 200;
+const pollRetryIntervalMs = 5000;
+const taskRetryIntervalMs = 60000;
+class NonRetryableError extends Error {
+}
+class TaskFinishedError extends Error {
 }
 class TrdlClient {
     constructor(opts) {
@@ -41532,179 +41539,131 @@ class TrdlClient {
         this.retry = opts.retry;
         this.maxDelay = opts.maxDelay;
         if (this.vaultToken != null && this.vaultApproleAuth != null) {
-            throw `unable to use vaultToken and vaultApproleAuth at the same time`;
+            throw new Error(`unable to use vaultToken and vaultApproleAuth at the same time`);
         }
         this.vaultClient = NodeVault({
             endpoint: opts.vaultAddr,
             token: opts.vaultToken,
+            requestOptions: { timeout: requestTimeoutMs },
         });
     }
     prepareVaultRequestOptions(opts) {
         return __awaiter(this, void 0, void 0, function* () {
-            if (this.vaultToken != null) {
+            if (this.vaultApproleAuth == null) {
                 return opts;
             }
-            if (this.vaultApproleAuth != null) {
-                var resp = yield this.vaultClient.write(`auth/approle/login`, { role_id: this.vaultApproleAuth.roleID, secret_id: this.vaultApproleAuth.secretID });
-                opts || (opts = {});
-                opts.headers || (opts.headers = {});
-                opts.headers["X-Vault-Token"] = resp.auth.client_token;
-                return opts;
-            }
+            var resp = yield this.vaultClient.write(`auth/approle/login`, { role_id: this.vaultApproleAuth.roleID, secret_id: this.vaultApproleAuth.secretID });
+            opts || (opts = {});
+            opts.headers || (opts.headers = {});
+            opts.headers["X-Vault-Token"] = resp.auth.client_token;
             return opts;
         });
     }
-    longRunningRequest(path, data, requestOptions) {
+    release(projectName, gitTag, taskLogger) {
         return __awaiter(this, void 0, void 0, function* () {
+            yield this.runTask(projectName, `${projectName}/release`, { git_tag: gitTag }, taskLogger);
+        });
+    }
+    publish(projectName, taskLogger) {
+        return __awaiter(this, void 0, void 0, function* () {
+            yield this.runTask(projectName, `${projectName}/publish`, {}, taskLogger);
+        });
+    }
+    runTask(projectName, path, data, taskLogger) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const deadline = Date.now() + this.maxDelay * 1000;
             while (true) {
                 try {
-                    return yield this.vaultClient.write(path, data, requestOptions);
+                    const taskID = yield this.createTask(path, data, deadline);
+                    yield this.watchTask(projectName, taskID, taskLogger, deadline);
+                    return;
+                }
+                catch (e) {
+                    if (e instanceof NonRetryableError) {
+                        throw e;
+                    }
+                    console.error(`[ERROR] ${e}`);
+                }
+                if (!this.retry) {
+                    throw new Error(`${path} operation failed and retry is disabled`);
+                }
+                if (Date.now() + taskRetryIntervalMs >= deadline) {
+                    throw new Error(`${path} operation exceeded maximum retry duration of ${this.maxDelay} seconds`);
+                }
+                console.log(`[INFO] Retrying ${path} in 1 minute...`);
+                yield this.delay(taskRetryIntervalMs);
+            }
+        });
+    }
+    createTask(path, data, deadline) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const requestOptions = yield this.prepareVaultRequestOptions();
+            while (true) {
+                try {
+                    const resp = yield this.vaultClient.write(path, data, requestOptions);
+                    return resp.data.task_uuid;
                 }
                 catch (e) {
                     if (e.message == "busy") {
+                        if (Date.now() >= deadline) {
+                            throw new NonRetryableError(`${path} operation exceeded maximum retry duration of ${this.maxDelay} seconds: server is busy`);
+                        }
                         console.log(`Will retry request at ${path} after 5sec: server is busy at the moment`);
                         yield this.delay(5000);
                         continue;
+                    }
+                    if (requestMayHaveReachedServer(e)) {
+                        throw new NonRetryableError(`${path} request got no response (${e}): the task may have been created, check the task list in Vault before running the operation again`);
                     }
                     throw e;
                 }
             }
         });
     }
-    withRetryRequest(path, data, taskLogger, action) {
-        return __awaiter(this, void 0, void 0, function* () {
-            const interval = 60000; // 1 minute
-            const maxRetryTime = this.maxDelay * 1000;
-            const startTime = Date.now();
-            while (true) {
-                try {
-                    const resp = yield this.longRunningRequest(path, data, yield this.prepareVaultRequestOptions());
-                    yield action(resp.data.task_uuid, taskLogger);
-                    return;
-                }
-                catch (e) {
-                    console.error(`[ERROR] ${e}`);
-                }
-                if (!this.retry) {
-                    throw `${path} operation failed and retry is disabled`;
-                }
-                if (Date.now() - startTime >= maxRetryTime) {
-                    throw `${path} operation exceeded maximum retry duration of ${this.maxDelay} seconds`;
-                }
-                console.log(`[INFO] Retrying ${path} in 1 minute...`);
-                yield this.delay(interval);
-            }
-        });
-    }
-    release(projectName, gitTag, taskLogger) {
-        return __awaiter(this, void 0, void 0, function* () {
-            yield this.withRetryRequest(`${projectName}/release`, { git_tag: gitTag }, taskLogger, (taskID, taskLogger) => __awaiter(this, void 0, void 0, function* () {
-                yield this.watchTask(projectName, taskID, taskLogger);
-            }));
-        });
-    }
-    publish(projectName, taskLogger) {
-        return __awaiter(this, void 0, void 0, function* () {
-            yield this.withRetryRequest(`${projectName}/publish`, {}, taskLogger, (taskID, taskLogger) => __awaiter(this, void 0, void 0, function* () {
-                yield this.watchTask(projectName, taskID, taskLogger);
-            }));
-        });
-    }
-    watchTask(projectName, taskID, taskLogger) {
+    watchTask(projectName, taskID, taskLogger, deadline) {
         return __awaiter(this, void 0, void 0, function* () {
             taskLogger(taskID, `Started release task ${taskID}`);
-            var ctx = newOperationContext();
-            this.watchTaskStatus(ctx, projectName, taskID)
-                .catch((err) => {
-                ctx.err = new Error(`error during watching task ${taskID} status: ${err.message}`);
-            });
-            this.watchTaskLogs(ctx, projectName, taskID, taskLogger)
-                .catch((err) => {
-                ctx.err = new Error(`error during watching task ${taskID} logs: ${err.message}`);
-            });
-            while (true) {
-                if (ctx.err != null) {
-                    yield this.gracefulShutdown(ctx);
-                    console.log(`[ERROR] Task ${taskID} error: ${ctx.err}`);
-                    throw ctx.err;
-                }
-                if (ctx.trdlTaskStatus != null) {
-                    if (ctx.trdlTaskStatus.status == "FAILED") {
-                        yield this.gracefulShutdown(ctx);
-                        throw `trdl task ${taskID} has failed: ${ctx.trdlTaskStatus.reason}`;
-                    }
-                    if (ctx.trdlTaskStatus.status == "SUCCEEDED") {
-                        yield this.gracefulShutdown(ctx);
-                        return;
-                    }
-                }
-                yield this.delay(200);
-            }
-        });
-    }
-    gracefulShutdown(ctx) {
-        return __awaiter(this, void 0, void 0, function* () {
-            ctx.contextCancelled = true;
-            while (true) {
-                //console.log(`[DEBUG] Check context "${ctx.watchTaskStatusActive}" "${ctx.watchTaskLogsActive}"`)
-                if (!ctx.watchTaskStatusActive && !ctx.watchTaskLogsActive) {
-                    return;
-                }
-                yield this.delay(200);
-            }
-            //console.log(`[DEBUG] graceful shutdown done`)
-        });
-    }
-    watchTaskStatus(ctx, projectName, taskID) {
-        return __awaiter(this, void 0, void 0, function* () {
-            ctx.watchTaskStatusActive = true;
-            var shutdown = false;
-            while (true) {
-                if (ctx.contextCancelled) {
-                    // Perform last request after context has been cancelled for graceful shutdown
-                    shutdown = true;
-                }
-                var resp = yield this.vaultClient.read(`${projectName}/task/${taskID}`, yield this.prepareVaultRequestOptions());
-                ctx.trdlTaskStatus = resp.data;
-                if (shutdown) {
-                    ctx.watchTaskStatusActive = false;
-                    //console.log(`[DEBUG] Watch task ${taskID} status operation has been stopped`)
-                    break;
-                }
-                yield this.delay(200);
-            }
-        });
-    }
-    watchTaskLogs(ctx, projectName, taskID, taskLogger) {
-        return __awaiter(this, void 0, void 0, function* () {
-            ctx.watchTaskLogsActive = true;
             var cursor = 0;
-            var shutdown = false;
             while (true) {
-                if (ctx.contextCancelled) {
-                    // Perform last request after context has been cancelled for graceful shutdown
-                    shutdown = true;
-                }
-                // console.log(`[DEBUG] cursor before request = ${cursor}`)
-                // TODO: Server should give line-by-line logs output, instead of byte-based. Log lines are never written partially as arbitrary bytes-stream.
-                // node-vault no longer forwards the request-style qs option, so the query goes into the path.
-                var resp = yield this.vaultClient.read(`${projectName}/task/${taskID}/log?limit=1000000000&offset=${cursor}`, yield this.prepareVaultRequestOptions());
-                // taskLogger(taskID, `[DEBUG] trdl task ${taskID} logs chunk:\n${util.inspect(resp)}`)
-                if (resp.data.result.length > 0) {
-                    var logLines = resp.data.result.trim().split(os.EOL);
-                    for (let line of logLines) {
-                        taskLogger(taskID, line.trim());
+                try {
+                    const requestOptions = yield this.prepareVaultRequestOptions();
+                    const task = (yield this.vaultClient.read(`${projectName}/task/${taskID}`, requestOptions)).data;
+                    if (task.status != "QUEUED") {
+                        cursor = yield this.printTaskLog(projectName, taskID, cursor, taskLogger, requestOptions);
                     }
-                    cursor += resp.data.result.length;
+                    switch (task.status) {
+                        case "SUCCEEDED":
+                            return;
+                        case "FAILED":
+                        case "CANCELED":
+                            throw new TaskFinishedError(`trdl task ${taskID} has ${task.status == "FAILED" ? "failed" : "been canceled"}: ${task.reason}`);
+                    }
                 }
-                // console.log(`[DEBUG] cursor after request = ${cursor}`)
-                if (shutdown) {
-                    ctx.watchTaskLogsActive = false;
-                    //console.log(`[DEBUG] Watch task ${taskID} logs operation has been stopped`)
-                    break;
+                catch (e) {
+                    if (e instanceof TaskFinishedError || !this.retry || Date.now() >= deadline) {
+                        throw e;
+                    }
+                    console.error(`[ERROR] Watching task ${taskID}: ${e}. Will retry in 5sec`);
+                    yield this.delay(pollRetryIntervalMs);
+                    continue;
                 }
-                yield this.delay(200);
+                yield this.delay(pollIntervalMs);
             }
+        });
+    }
+    printTaskLog(projectName, taskID, cursor, taskLogger, requestOptions) {
+        return __awaiter(this, void 0, void 0, function* () {
+            // node-vault no longer forwards the request-style qs option, so the query goes into the path.
+            var resp = yield this.vaultClient.read(`${projectName}/task/${taskID}/log?limit=1000000000&offset=${cursor}`, requestOptions);
+            if (resp.data.result.length == 0) {
+                return cursor;
+            }
+            // TODO: Server should give line-by-line logs output, instead of byte-based. Log lines are never written partially as arbitrary bytes-stream.
+            for (let line of resp.data.result.trim().split(os.EOL)) {
+                taskLogger(taskID, line.trim());
+            }
+            // The server slices the log by bytes, not by UTF-16 code units.
+            return cursor + Buffer.byteLength(resp.data.result, "utf8");
         });
     }
     delay(ms) {
@@ -41712,6 +41671,13 @@ class TrdlClient {
     }
 }
 exports.TrdlClient = TrdlClient;
+// A request that got an HTTP response, or never connected, did not create anything on the server.
+function requestMayHaveReachedServer(e) {
+    if (e.response != null) {
+        return false;
+    }
+    return !["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"].includes(e.code);
+}
 
 
 /***/ },

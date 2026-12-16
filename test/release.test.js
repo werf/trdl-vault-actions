@@ -1,0 +1,175 @@
+const { test } = require("node:test")
+const assert = require("node:assert/strict")
+const http = require("node:http")
+const path = require("node:path")
+const { spawn } = require("node:child_process")
+
+const releaseBundle = path.join(__dirname, "..", "dist", "actions", "release", "index.js")
+
+function startServer(handler) {
+    const requests = []
+    const server = http.createServer((req, res) => {
+        let body = ""
+        req.on("data", (chunk) => (body += chunk))
+        req.on("end", () => {
+            requests.push({ method: req.method, url: req.url, body })
+            handler(req, res, body)
+        })
+    })
+    return new Promise((resolve) => {
+        server.listen(0, "127.0.0.1", () => {
+            resolve({ url: `http://127.0.0.1:${server.address().port}`, requests, close: () => server.close() })
+        })
+    })
+}
+
+function reply(res, code, obj) {
+    const body = JSON.stringify(obj)
+    res.writeHead(code, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) })
+    res.end(body)
+}
+
+// Mirrors the trdl plugin: a task log grows by one chunk per log request and is sliced by byte offset.
+function startVault(scenario) {
+    const sc = {
+        statuses: ["RUNNING", "RUNNING", "SUCCEEDED"],
+        chunks: ["line 1\n", "line 2\n"],
+        failingStatusRequests: [],
+        ...scenario,
+    }
+    let statusRequests = 0
+    let logRequests = 0
+
+    return startServer((req, res) => {
+        const url = new URL(req.url, "http://vault")
+
+        if (url.pathname == "/v1/auth/approle/login") {
+            if (sc.loginRedirect) {
+                res.writeHead(307, { Location: sc.loginRedirect })
+                return res.end()
+            }
+            return reply(res, 200, { auth: { client_token: "client-token" } })
+        }
+
+        if (url.pathname == "/v1/proj/release") {
+            if (sc.dropCreate) {
+                return req.socket.destroy()
+            }
+            if (sc.createError) {
+                return reply(res, 500, { errors: ["internal error"] })
+            }
+            return reply(res, 200, { data: { task_uuid: "task-1" } })
+        }
+
+        if (url.pathname == "/v1/proj/task/task-1") {
+            statusRequests++
+            if (sc.failingStatusRequests.includes(statusRequests)) {
+                return reply(res, 500, { errors: ["internal error"] })
+            }
+            const status = sc.statuses[Math.min(statusRequests, sc.statuses.length) - 1]
+            return reply(res, 200, { data: { status, reason: "task reason" } })
+        }
+
+        if (url.pathname == "/v1/proj/task/task-1/log") {
+            logRequests++
+            const finished = statusRequests >= sc.statuses.length
+            const log = Buffer.from(sc.chunks.slice(0, finished ? sc.chunks.length : logRequests).join(""))
+            const offset = parseInt(url.searchParams.get("offset"))
+            return reply(res, 200, { data: { result: log.subarray(offset).toString() } })
+        }
+
+        reply(res, 404, { errors: [`unexpected request ${req.method} ${req.url}`] })
+    })
+}
+
+function runRelease(vaultAddr, inputs) {
+    const env = {
+        PATH: process.env.PATH,
+        "INPUT_VAULT-ADDR": vaultAddr,
+        "INPUT_PROJECT-NAME": "proj",
+        "INPUT_GIT-TAG": "v1.2.3",
+        "INPUT_VAULT-AUTH-METHOD": "approle",
+        "INPUT_VAULT-ROLE-ID": "role-id",
+        "INPUT_VAULT-SECRET-ID": "secret-id",
+        INPUT_RETRY: "false",
+        ...inputs,
+    }
+    return new Promise((resolve) => {
+        const child = spawn(process.execPath, [releaseBundle], { env, timeout: 20000, killSignal: "SIGKILL" })
+        let stdout = ""
+        child.stdout.on("data", (chunk) => (stdout += chunk))
+        child.stderr.on("data", (chunk) => (stdout += chunk))
+        child.on("close", (code) => resolve({ code, stdout }))
+    })
+}
+
+function taskLines(stdout) {
+    return stdout.split("\n").filter((line) => line.startsWith("[task-1] ") && !line.includes("Started release task"))
+}
+
+test("prints a non-ASCII task log once and succeeds", { timeout: 30000 }, async () => {
+    const vault = await startVault({ statuses: ["RUNNING", "RUNNING", "RUNNING", "RUNNING", "SUCCEEDED"], chunks: ["Я🙂\n", "é\n", "abc\n", "Конец\n"] })
+    const result = await runRelease(vault.url)
+    vault.close()
+
+    assert.equal(result.code, 0, result.stdout)
+    assert.deepEqual(taskLines(result.stdout), ["[task-1] Я🙂", "[task-1] é", "[task-1] abc", "[task-1] Конец"])
+})
+
+test("fails instead of hanging when polling the task fails and retry is disabled", { timeout: 30000 }, async () => {
+    const vault = await startVault({ failingStatusRequests: [2] })
+    const result = await runRelease(vault.url)
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /operation failed and retry is disabled/)
+})
+
+test("keeps watching the same task after a failed poll when retry is enabled", { timeout: 30000 }, async () => {
+    const vault = await startVault({ failingStatusRequests: [2] })
+    const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
+    vault.close()
+
+    assert.equal(result.code, 0, result.stdout)
+    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
+    assert.deepEqual(taskLines(result.stdout), ["[task-1] line 1", "[task-1] line 2"])
+})
+
+test("fails when the task is canceled", { timeout: 30000 }, async () => {
+    const vault = await startVault({ statuses: ["RUNNING", "CANCELED"] })
+    const result = await runRelease(vault.url)
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /trdl task task-1 has been canceled: task reason/)
+})
+
+test("does not create the task again when the create response is lost", { timeout: 30000 }, async () => {
+    const vault = await startVault({ dropCreate: true })
+    const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /the task may have been created/)
+    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
+})
+
+test("does not follow redirects with the AppRole secret", { timeout: 30000 }, async () => {
+    const other = await startServer((req, res) => reply(res, 200, { auth: { client_token: "client-token" } }))
+    const vault = await startVault({ loginRedirect: `${other.url}/v1/auth/approle/login` })
+    const result = await runRelease(vault.url)
+    vault.close()
+    other.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.deepEqual(other.requests, [])
+})
+
+test("stops retrying after maxDelay seconds", { timeout: 30000 }, async () => {
+    const vault = await startVault({ createError: true })
+    const result = await runRelease(vault.url, { INPUT_RETRY: "true", INPUT_MAXDELAY: "1" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /exceeded maximum retry duration of 1 seconds/)
+})

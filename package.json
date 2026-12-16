@@ -4,7 +4,8 @@
   "description": "client side package to work with trdl release server",
   "scripts": {
     "dist": "./dist.sh",
-    "build": "npx tsc --build"
+    "build": "npx tsc --build",
+    "test": "node --test test/*.test.js"
   },
   "repository": {
     "type": "git",
@@ -23,6 +24,7 @@
   "homepage": "https://github.com/werf/trdl-vault-actions#readme",
   "dependencies": {
     "@actions/core": "^2.0.3",
+    "axios": "^1.22.0",
     "node-vault": "^0.13.0"
   },
   "devDependencies": {
