@@ -274,6 +274,26 @@ test("stops waiting for a busy server after maxDelay seconds", { timeout: 30000 
     assert.match(result.stdout, /exceeded maximum retry duration of 1 seconds: server is busy/)
 })
 
+test("does not wait for a busy server with maxDelay 0", { timeout: 30000 }, async () => {
+    const vault = await startVault({ busyCreates: 1 })
+    const result = await runRelease(vault.url, { INPUT_MAXDELAY: "0" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /exceeded maximum retry duration of 0 seconds: server is busy/)
+    assert.equal(vault.requests.filter((r) => r.url.startsWith("/v1/proj/release")).length, 1)
+})
+
+test("fails on a maxDelay that is not a whole number of seconds", { timeout: 30000 }, async () => {
+    const vault = await startVault({})
+    const result = await runRelease(vault.url, { INPUT_MAXDELAY: "6h" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /maxDelay must be a whole number of seconds, got "6h"/)
+    assert.equal(vault.requests.length, 0)
+})
+
 test("stops repeating a failed poll after maxDelay seconds", { timeout: 30000 }, async () => {
     const vault = await startVault({ failingStatusRequests: [1, 2] })
     const result = await runRelease(vault.url, { INPUT_RETRY: "true", INPUT_MAXDELAY: "1" })
