@@ -24,6 +24,6 @@ jobs:
         run: |
           npm run dist
           git add --intent-to-add dist
-          git diff --exit-code dist
+          git diff --exit-code HEAD -- dist
 
       - run: npm test
