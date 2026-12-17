@@ -41682,7 +41682,7 @@ function requestMayHaveReachedServer(e) {
     if (e.response != null) {
         const status = e.response.statusCode;
         if (status == 503) {
-            return !vaultUnavailableErrors.some((message) => e.message.includes(message));
+            return !vaultUnavailableErrors.includes(e.message);
         }
         return [502, 504].includes(status);
     }

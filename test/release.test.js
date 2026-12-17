@@ -196,7 +196,7 @@ test("fails when the task has failed", { timeout: 30000 }, async () => {
     assert.match(result.stdout, /trdl task task-1 has failed: task reason/)
 })
 
-for (const [status, error] of [[502, "internal error"], [504, "internal error"], [503, "upstream connect error"], [502, "busy"]]) {
+for (const [status, error] of [[502, "internal error"], [504, "internal error"], [503, "upstream connect error"], [503, "upstream reset; node is not active"], [502, "busy"]]) {
     test(`does not create the task again after a gateway error ${status} "${error}"`, { timeout: 30000 }, async () => {
         const vault = await startVault({ createStatus: status, createError: error })
         const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
@@ -218,12 +218,14 @@ test("logs in with AppRole before every request", { timeout: 30000 }, async () =
     assert.equal(logins, vault.requests.length - logins)
 })
 
-test("treats a sealed Vault as a failure that did not create the task", { timeout: 30000 }, async () => {
-    const vault = await startVault({ createStatus: 503, createError: "Vault is sealed" })
-    const result = await runRelease(vault.url)
-    vault.close()
+for (const error of ["Vault is sealed", "node is not active", "no active Vault instance found"]) {
+    test(`treats a 503 "${error}" from Vault as a failure that did not create the task`, { timeout: 30000 }, async () => {
+        const vault = await startVault({ createStatus: 503, createError: error })
+        const result = await runRelease(vault.url)
+        vault.close()
 
-    assert.equal(result.code, 1, result.stdout)
-    assert.match(result.stdout, /operation failed and retry is disabled/)
-    assert.doesNotMatch(result.stdout, /the task may have been created/)
-})
+        assert.equal(result.code, 1, result.stdout)
+        assert.match(result.stdout, /operation failed and retry is disabled/)
+        assert.doesNotMatch(result.stdout, /the task may have been created/)
+    })
+}
