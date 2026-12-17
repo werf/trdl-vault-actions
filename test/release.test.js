@@ -61,6 +61,10 @@ function startVault(scenario) {
         usedTokens.add(token)
 
         if (url.pathname == "/v1/proj/release") {
+            if (sc.busyCreates > 0) {
+                sc.busyCreates--
+                return reply(res, 400, { errors: ["busy"] })
+            }
             if (sc.dropCreate) {
                 return req.socket.destroy()
             }
@@ -192,27 +196,20 @@ test("fails when the task has failed", { timeout: 30000 }, async () => {
     assert.match(result.stdout, /trdl task task-1 has failed: task reason/)
 })
 
-test("does not start a canceled task again when retry is enabled", { timeout: 30000 }, async () => {
-    const vault = await startVault({ statuses: ["RUNNING", "CANCELED"] })
-    const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
-    vault.close()
+for (const status of [502, 504]) {
+    test(`does not create the task again after a gateway error ${status}`, { timeout: 30000 }, async () => {
+        const vault = await startVault({ createStatus: status })
+        const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
+        vault.close()
 
-    assert.equal(result.code, 1, result.stdout)
-    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
-})
-
-test("does not create the task again after a gateway timeout", { timeout: 30000 }, async () => {
-    const vault = await startVault({ createStatus: 504 })
-    const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
-    vault.close()
-
-    assert.equal(result.code, 1, result.stdout)
-    assert.match(result.stdout, /the task may have been created/)
-    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
-})
+        assert.equal(result.code, 1, result.stdout)
+        assert.match(result.stdout, /the task may have been created/)
+        assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
+    })
+}
 
 test("logs in with AppRole before every request", { timeout: 30000 }, async () => {
-    const vault = await startVault({ singleUseTokens: true })
+    const vault = await startVault({ singleUseTokens: true, busyCreates: 1 })
     const result = await runRelease(vault.url)
     vault.close()
 

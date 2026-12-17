@@ -41597,13 +41597,16 @@ class TrdlClient {
     }
     createTask(path, data, deadline) {
         return __awaiter(this, void 0, void 0, function* () {
-            const requestOptions = yield this.prepareVaultRequestOptions();
             while (true) {
+                const requestOptions = yield this.prepareVaultRequestOptions();
                 try {
                     const resp = yield this.vaultClient.write(path, data, requestOptions);
                     return resp.data.task_uuid;
                 }
                 catch (e) {
+                    if (requestMayHaveReachedServer(e)) {
+                        throw new NonRetryableError(`${path} request may have reached Vault without a usable response (${e}): the task may have been created, check the task list in Vault before running the operation again`);
+                    }
                     if (e.message == "busy") {
                         if (Date.now() >= deadline) {
                             throw new NonRetryableError(`${path} operation exceeded maximum retry duration of ${this.maxDelay} seconds: server is busy`);
@@ -41611,9 +41614,6 @@ class TrdlClient {
                         console.log(`Will retry request at ${path} after 5sec: server is busy at the moment`);
                         yield this.delay(5000);
                         continue;
-                    }
-                    if (requestMayHaveReachedServer(e)) {
-                        throw new NonRetryableError(`${path} request may have reached Vault without a usable response (${e}): the task may have been created, check the task list in Vault before running the operation again`);
                     }
                     throw e;
                 }
@@ -41636,12 +41636,13 @@ class TrdlClient {
                         case "FAILED":
                             throw new TaskFinishedError(`trdl task ${taskID} has failed: ${task.reason}`);
                         case "CANCELED":
-                            // Someone stopped the task on purpose: do not start it again.
-                            throw new NonRetryableError(`trdl task ${taskID} has been canceled: ${task.reason}`);
+                            // The plugin cancels the tasks it finds unfinished after a restart; a task canceled through the
+                            // API ends as FAILED. With retry enabled, both are started again.
+                            throw new TaskFinishedError(`trdl task ${taskID} has been canceled: ${task.reason}`);
                     }
                 }
                 catch (e) {
-                    if (e instanceof TaskFinishedError || e instanceof NonRetryableError || !this.retry || Date.now() >= deadline) {
+                    if (e instanceof TaskFinishedError || !this.retry || Date.now() >= deadline) {
                         throw e;
                     }
                     console.error(`[ERROR] Watching task ${taskID}: ${e}. Will retry in 5sec`);
