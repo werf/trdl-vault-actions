@@ -1,26 +1,17 @@
 import NodeVault = require("node-vault")
-import util = require("util")
 import os = require("os")
-import { Option } from "node-vault";
+import axios from "axios"
+
+// node-vault builds its axios instance from axios.defaults when the client is created. Following a redirect would
+// resend the AppRole secret_id and X-Vault-Token to whatever address the Location header names.
+axios.defaults.maxRedirects = 0
+
+const requestTimeoutMs = 60000
+const pollIntervalMs = 200
+const pollRetryIntervalMs = 5000
+const taskRetryIntervalMs = 60000
 
 type TaskLogger = (taskID: string, msg: string) => void
-
-interface operationContext {
-    contextCancelled: boolean
-    watchTaskLogsActive: boolean
-    watchTaskStatusActive: boolean
-    trdlTaskStatus: any
-    err?: Error
-}
-
-function newOperationContext(): operationContext {
-    return {
-        contextCancelled: false,
-        watchTaskLogsActive: false,
-        watchTaskStatusActive: false,
-        trdlTaskStatus: null,
-    }
-}
 
 export interface TrdlClientOptions {
     vaultAddr: string
@@ -34,6 +25,10 @@ export interface VaultApproleAuth {
     roleID: string
     secretID: string
 }
+
+class NonRetryableError extends Error {}
+
+class TaskFinishedError extends Error {}
 
 export class TrdlClient {
     private vaultToken?: string
@@ -49,43 +44,85 @@ export class TrdlClient {
         this.maxDelay = opts.maxDelay
 
         if (this.vaultToken != null && this.vaultApproleAuth != null) {
-            throw `unable to use vaultToken and vaultApproleAuth at the same time`
+            throw new Error(`unable to use vaultToken and vaultApproleAuth at the same time`)
         }
 
         this.vaultClient = NodeVault({
             endpoint: opts.vaultAddr,
             token: opts.vaultToken,
+            requestOptions: { timeout: requestTimeoutMs },
         })
     }
 
     private async prepareVaultRequestOptions(opts?: NodeVault.Option): Promise<NodeVault.Option | undefined> {
-        if (this.vaultToken != null) {
+        if (this.vaultApproleAuth == null) {
             return opts
         }
 
-        if (this.vaultApproleAuth != null) {
-            var resp = await this.vaultClient.write(`auth/approle/login`, { role_id: this.vaultApproleAuth.roleID, secret_id: this.vaultApproleAuth.secretID })
+        var resp = await this.vaultClient.write(`auth/approle/login`, { role_id: this.vaultApproleAuth.roleID, secret_id: this.vaultApproleAuth.secretID })
 
-            opts ||= {}
-            opts.headers ||= {}
-            opts.headers["X-Vault-Token"] = resp.auth.client_token
-
-            return opts
-        }
+        opts ||= {}
+        opts.headers ||= {}
+        opts.headers["X-Vault-Token"] = resp.auth.client_token
 
         return opts
     }
 
-    private async longRunningRequest(path: string, data: any, requestOptions?: NodeVault.Option): Promise<any> {
+    async release(projectName: string, gitTag: string, taskLogger: TaskLogger): Promise<void> {
+        await this.runTask(projectName, `${projectName}/release`, { git_tag: gitTag }, taskLogger)
+    }
+
+    async publish(projectName: string, taskLogger: TaskLogger): Promise<void> {
+        await this.runTask(projectName, `${projectName}/publish`, {}, taskLogger)
+    }
+
+    private async runTask(projectName: string, path: string, data: any, taskLogger: TaskLogger): Promise<void> {
+        const deadline = Date.now() + this.maxDelay * 1000
+
         while (true) {
             try {
-                return await this.vaultClient.write(path, data, requestOptions)
+                const taskID = await this.createTask(path, data, deadline)
+                await this.watchTask(projectName, taskID, taskLogger, deadline)
+                return
             } catch (e) {
+                if (e instanceof NonRetryableError) {
+                    throw e
+                }
+                console.error(`[ERROR] ${e}`)
+            }
+
+            if (!this.retry) {
+                throw new Error(`${path} operation failed and retry is disabled`)
+            }
+
+            if (Date.now() + taskRetryIntervalMs >= deadline) {
+                throw new Error(`${path} operation exceeded maximum retry duration of ${this.maxDelay} seconds`)
+            }
+
+            console.log(`[INFO] Retrying ${path} in 1 minute...`)
+            await this.delay(taskRetryIntervalMs)
+        }
+    }
+
+    private async createTask(path: string, data: any, deadline: number): Promise<string> {
+        while (true) {
+            const requestOptions = await this.prepareVaultRequestOptions()
+
+            try {
+                const resp = await this.vaultClient.write(path, data, requestOptions)
+                return resp.data.task_uuid
+            } catch (e) {
+                if (requestMayHaveReachedServer(e)) {
+                    throw new NonRetryableError(`${path} request may have reached Vault without a usable response (${e}): the task may have been created, check the task list in Vault before running the operation again`)
+                }
+
                 if (e.message == "busy") {
+                    if (Date.now() >= deadline) {
+                        throw new NonRetryableError(`${path} operation exceeded maximum retry duration of ${this.maxDelay} seconds: server is busy`)
+                    }
+
                     console.log(`Will retry request at ${path} after 5sec: server is busy at the moment`)
-
                     await this.delay(5000)
-
                     continue
                 }
 
@@ -94,181 +131,92 @@ export class TrdlClient {
         }
     }
 
-    private async withRetryRequest(
-        path: string,
-        data: any,
-        taskLogger: TaskLogger,
-        action: (taskID: string, taskLogger: TaskLogger) => Promise<void>
-    ): Promise<void> {
-        const interval = 60000; // 1 minute
-        const maxRetryTime = this.maxDelay * 1000;
-        const startTime = Date.now();
+    private async watchTask(projectName: string, taskID: string, taskLogger: TaskLogger, deadline: number): Promise<void> {
+        taskLogger(taskID, `Started release task ${taskID}`)
+
+        var cursor = 0
 
         while (true) {
             try {
-                const resp = await this.longRunningRequest(path, data, await this.prepareVaultRequestOptions());
-                await action(resp.data.task_uuid, taskLogger);
-                return;
+                const task = (await this.vaultClient.read(`${projectName}/task/${taskID}`, await this.prepareVaultRequestOptions())).data
+
+                // The plugin answers the log request of a queued task with an error. The log of a finished task is
+                // printed on a best-effort basis: its status is already known.
+                if (task.status != "QUEUED") {
+                    try {
+                        cursor = await this.printTaskLog(projectName, taskID, cursor, taskLogger)
+                    } catch (e) {
+                        if (!["SUCCEEDED", "FAILED", "CANCELED"].includes(task.status)) {
+                            throw e
+                        }
+                        console.error(`[ERROR] Reading the log of trdl task ${taskID}, which has finished as ${task.status}: ${e}`)
+                    }
+                }
+
+                switch (task.status) {
+                    case "SUCCEEDED":
+                        return
+                    case "FAILED":
+                        throw new TaskFinishedError(`trdl task ${taskID} has failed: ${task.reason}`)
+                    case "CANCELED":
+                        // The plugin cancels the tasks it finds unfinished after a restart; a task canceled through the
+                        // API ends as FAILED. With retry enabled, both are started again.
+                        throw new TaskFinishedError(`trdl task ${taskID} has been canceled: ${task.reason}`)
+                }
             } catch (e) {
-                console.error(`[ERROR] ${e}`);
-            }
-
-            if (!this.retry) {
-                throw `${path} operation failed and retry is disabled`;
-            }
-
-            if (Date.now() - startTime >= maxRetryTime) {
-                throw `${path} operation exceeded maximum retry duration of ${this.maxDelay} seconds`;
-            }
-
-            console.log(`[INFO] Retrying ${path} in 1 minute...`);
-            await this.delay(interval);
-        }
-    }
-
-
-    async release(projectName: string, gitTag: string, taskLogger: TaskLogger): Promise<void> {
-        await this.withRetryRequest(
-            `${projectName}/release`,
-            { git_tag: gitTag },
-            taskLogger,
-            async (taskID, taskLogger) => {
-                await this.watchTask(projectName, taskID, taskLogger);
-            }
-        );
-    }
-
-    async publish(projectName: string, taskLogger: TaskLogger): Promise<void> {
-        await this.withRetryRequest(
-            `${projectName}/publish`,
-            {},
-            taskLogger,
-            async (taskID, taskLogger) => {
-                await this.watchTask(projectName, taskID, taskLogger);
-            }
-        );
-    }
-
-    private async watchTask(projectName: string, taskID: string, taskLogger: TaskLogger): Promise<void> {
-        taskLogger(taskID, `Started release task ${taskID}`)
-
-        var ctx = newOperationContext()
-
-        this.watchTaskStatus(ctx, projectName, taskID)
-            .catch((err) => {
-                ctx.err = new Error(`error during watching task ${taskID} status: ${err.message}`)
-            })
-
-        this.watchTaskLogs(ctx, projectName, taskID, taskLogger)
-            .catch((err) => {
-                ctx.err = new Error(`error during watching task ${taskID} logs: ${err.message}`)
-            })
-
-        while (true) {
-            if (ctx.err != null) {
-                await this.gracefulShutdown(ctx)
-
-                console.log(`[ERROR] Task ${taskID} error: ${ctx.err}`)
-                throw ctx.err
-            }
-
-            if (ctx.trdlTaskStatus != null) {
-                if (ctx.trdlTaskStatus.status == "FAILED") {
-                    await this.gracefulShutdown(ctx)
-                    throw `trdl task ${taskID} has failed: ${ctx.trdlTaskStatus.reason}`
+                if (e instanceof TaskFinishedError) {
+                    throw e
+                }
+                if (!this.retry || Date.now() >= deadline) {
+                    const reason = this.retry ? `maxDelay of ${this.maxDelay} seconds ran out` : "retry is disabled"
+                    throw new NonRetryableError(`stopped watching trdl task ${taskID} because ${reason} (${e}): the task may still be running, check it in Vault before running the operation again`)
                 }
 
-                if (ctx.trdlTaskStatus.status == "SUCCEEDED") {
-                    await this.gracefulShutdown(ctx)
-                    return
-                }
+                console.error(`[ERROR] Watching task ${taskID}: ${e}. Will retry in 5sec`)
+                await this.delay(pollRetryIntervalMs)
+                continue
             }
 
-            await this.delay(200)
+            await this.delay(pollIntervalMs)
         }
     }
 
-    private async gracefulShutdown(ctx: operationContext): Promise<void> {
-        ctx.contextCancelled = true
+    private async printTaskLog(projectName: string, taskID: string, cursor: number, taskLogger: TaskLogger): Promise<number> {
+        // node-vault no longer forwards the request-style qs option, so the query goes into the path.
+        var resp = await this.vaultClient.read(`${projectName}/task/${taskID}/log?limit=1000000000&offset=${cursor}`, await this.prepareVaultRequestOptions())
 
-        while (true) {
-            //console.log(`[DEBUG] Check context "${ctx.watchTaskStatusActive}" "${ctx.watchTaskLogsActive}"`)
-            if (!ctx.watchTaskStatusActive && !ctx.watchTaskLogsActive) {
-                return
-            }
-            await this.delay(200)
+        if (resp.data.result.length == 0) {
+            return cursor
         }
 
-        //console.log(`[DEBUG] graceful shutdown done`)
-    }
-
-    private async watchTaskStatus(ctx: operationContext, projectName: string, taskID: string): Promise<void> {
-        ctx.watchTaskStatusActive = true
-
-        var shutdown = false
-
-        while (true) {
-            if (ctx.contextCancelled) {
-                // Perform last request after context has been cancelled for graceful shutdown
-                shutdown = true
-            }
-
-            var resp = await this.vaultClient.read(`${projectName}/task/${taskID}`, await this.prepareVaultRequestOptions())
-
-            ctx.trdlTaskStatus = resp.data
-
-            if (shutdown) {
-                ctx.watchTaskStatusActive = false
-                //console.log(`[DEBUG] Watch task ${taskID} status operation has been stopped`)
-                break
-            }
-
-            await this.delay(200)
+        // TODO: Server should give line-by-line logs output, instead of byte-based. Log lines are never written partially as arbitrary bytes-stream.
+        for (let line of resp.data.result.trim().split(os.EOL)) {
+            taskLogger(taskID, line.trim())
         }
-    }
 
-    private async watchTaskLogs(ctx: operationContext, projectName: string, taskID: string, taskLogger: TaskLogger): Promise<void> {
-        ctx.watchTaskLogsActive = true
-
-        var cursor = 0
-        var shutdown = false
-
-        while (true) {
-            if (ctx.contextCancelled) {
-                // Perform last request after context has been cancelled for graceful shutdown
-                shutdown = true
-            }
-
-            // console.log(`[DEBUG] cursor before request = ${cursor}`)
-
-            // TODO: Server should give line-by-line logs output, instead of byte-based. Log lines are never written partially as arbitrary bytes-stream.
-            // node-vault no longer forwards the request-style qs option, so the query goes into the path.
-            var resp = await this.vaultClient.read(`${projectName}/task/${taskID}/log?limit=1000000000&offset=${cursor}`, await this.prepareVaultRequestOptions())
-            // taskLogger(taskID, `[DEBUG] trdl task ${taskID} logs chunk:\n${util.inspect(resp)}`)
-
-            if (resp.data.result.length > 0) {
-                var logLines = resp.data.result.trim().split(os.EOL)
-
-                for (let line of logLines) {
-                    taskLogger(taskID, line.trim())
-                }
-
-                cursor += resp.data.result.length
-            }
-
-            // console.log(`[DEBUG] cursor after request = ${cursor}`)
-
-            if (shutdown) {
-                ctx.watchTaskLogsActive = false
-                //console.log(`[DEBUG] Watch task ${taskID} logs operation has been stopped`)
-                break
-            }
-
-            await this.delay(200)
-        }
+        // The server slices the log by bytes, not by UTF-16 code units.
+        return cursor + Buffer.byteLength(resp.data.result, "utf8")
     }
 
     private delay(ms: number) {
         return new Promise(resolve => setTimeout(resolve, ms));
     }
+}
+
+// Errors Vault itself answers with 503 when it cannot serve the request.
+const vaultUnavailableErrors = ["Vault is sealed", "node is not active", "no active Vault instance found"]
+
+// An error response from Vault itself, or a refused connection, means nothing was created. A lost or cut-off
+// response, a redirect (a standby answers 307 when forwarding to the active node fails) or a gateway error, including
+// a proxy's 503 after the upstream connection broke, may come after Vault has already accepted the request.
+function requestMayHaveReachedServer(e: any): boolean {
+    const status = e.response?.statusCode
+    if (status != null) {
+        if (status == 503) {
+            return !vaultUnavailableErrors.includes(e.message)
+        }
+        return (status >= 300 && status < 400) || [502, 504].includes(status)
+    }
+
+    return !["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"].includes(e.code)
 }

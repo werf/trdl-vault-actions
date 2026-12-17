@@ -7,7 +7,7 @@ export function getActionTrdlClientOptions(): trdl.TrdlClientOptions {
     opts = {
         vaultAddr: core.getInput('vault-addr', { required: true }),
         retry: core.getInput('retry', { required: false }) === 'true',
-        maxDelay: parseInt(core.getInput('max-delay', { required: false })) || 21600
+        maxDelay: parseInt(core.getInput('maxDelay', { required: false })) || 21600
     }
 
     var vaultToken = core.getInput('vault-token')
@@ -18,7 +18,7 @@ export function getActionTrdlClientOptions(): trdl.TrdlClientOptions {
     var authMethod = core.getInput('vault-auth-method')
     if (authMethod != "") {
         if (opts.vaultToken != null) {
-            throw `unable to use vault-token and non empty vault-auth-method at the same time`
+            throw new Error(`unable to use vault-token and non empty vault-auth-method at the same time`)
         }
 
         switch (authMethod) {
@@ -30,7 +30,7 @@ export function getActionTrdlClientOptions(): trdl.TrdlClientOptions {
                 break
 
             default:
-                throw `unsupported vault-auth-method "${authMethod}", expected "approle" or empty field`
+                throw new Error(`unsupported vault-auth-method "${authMethod}", expected "approle" or empty field`)
         }
     }
 

@@ -1,4 +1,5 @@
 #!/bin/bash
+set -e
 
 mkdir -p dist/actions
 for f in $(ls src/actions/) ; do
