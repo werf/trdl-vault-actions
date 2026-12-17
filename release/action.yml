@@ -24,6 +24,7 @@ inputs:
       and a failed status or log request is repeated every 5 seconds. A create request that may have reached Vault
       without a usable answer is never repeated, so the task is not started twice.
       If `false`, the first failure fails the action.
+      A failure to read the log of a finished task is only reported: the task's status decides the result.
       Waiting while the server is busy with another task is not a retry and happens in both cases, up to `maxDelay`.
     required: false
     default: "true"

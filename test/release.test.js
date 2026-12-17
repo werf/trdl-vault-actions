@@ -312,3 +312,18 @@ test("succeeds when the log of a succeeded task cannot be read", { timeout: 3000
     assert.equal(result.code, 0, result.stdout)
     assert.match(result.stdout, /Reading the log of trdl task task-1, which has finished as SUCCEEDED/)
 })
+
+for (const [statuses, failingLogRequest, message] of [
+    [["RUNNING", "SUCCEEDED"], 1, /stopped watching trdl task task-1 .*: the task may still be running/],
+    [["RUNNING", "FAILED"], 2, /trdl task task-1 has failed: task reason/],
+    [["RUNNING", "CANCELED"], 2, /trdl task task-1 has been canceled: task reason/],
+]) {
+    test(`fails when the log cannot be read while the task is ${statuses[failingLogRequest - 1]}`, { timeout: 30000 }, async () => {
+        const vault = await startVault({ statuses, failingLogRequests: [failingLogRequest] })
+        const result = await runRelease(vault.url)
+        vault.close()
+
+        assert.equal(result.code, 1, result.stdout)
+        assert.match(result.stdout, message)
+    })
+}
