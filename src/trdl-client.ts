@@ -168,7 +168,8 @@ export class TrdlClient {
                     throw e
                 }
                 if (!this.retry || Date.now() >= deadline) {
-                    throw new NonRetryableError(`stopped watching trdl task ${taskID} (${e}): the task may still be running, check it in Vault before running the operation again`)
+                    const reason = this.retry ? `maxDelay of ${this.maxDelay} seconds ran out` : "retry is disabled"
+                    throw new NonRetryableError(`stopped watching trdl task ${taskID} because ${reason} (${e}): the task may still be running, check it in Vault before running the operation again`)
                 }
 
                 console.error(`[ERROR] Watching task ${taskID}: ${e}. Will retry in 5sec`)

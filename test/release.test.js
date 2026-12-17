@@ -148,7 +148,7 @@ test("fails instead of hanging when polling the task fails and retry is disabled
     vault.close()
 
     assert.equal(result.code, 1, result.stdout)
-    assert.match(result.stdout, /stopped watching trdl task task-1 .*: the task may still be running/)
+    assert.match(result.stdout, /stopped watching trdl task task-1 because retry is disabled .*: the task may still be running/)
 })
 
 test("keeps watching the same task after a failed poll when retry is enabled", { timeout: 30000 }, async () => {
@@ -280,7 +280,7 @@ test("stops repeating a failed poll after maxDelay seconds", { timeout: 30000 },
     vault.close()
 
     assert.equal(result.code, 1, result.stdout)
-    assert.match(result.stdout, /stopped watching trdl task task-1 .*: the task may still be running/)
+    assert.match(result.stdout, /stopped watching trdl task task-1 because maxDelay of 1 seconds ran out .*: the task may still be running/)
     assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
 })
 
