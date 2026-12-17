@@ -41676,16 +41676,17 @@ class TrdlClient {
 exports.TrdlClient = TrdlClient;
 // Errors Vault itself answers with 503 when it cannot serve the request.
 const vaultUnavailableErrors = ["Vault is sealed", "node is not active", "no active Vault instance found"];
-// An error response from Vault itself, or a refused connection, means nothing was created. A lost response or a
-// gateway error, including a proxy's 503 after the upstream connection broke, may come after Vault has already
-// accepted the request.
+// An error response from Vault itself, or a refused connection, means nothing was created. A lost or cut-off
+// response, a redirect (a standby answers 307 when forwarding to the active node fails) or a gateway error, including
+// a proxy's 503 after the upstream connection broke, may come after Vault has already accepted the request.
 function requestMayHaveReachedServer(e) {
-    if (e.response != null) {
-        const status = e.response.statusCode;
+    var _a;
+    const status = (_a = e.response) === null || _a === void 0 ? void 0 : _a.statusCode;
+    if (status != null) {
         if (status == 503) {
             return !vaultUnavailableErrors.includes(e.message);
         }
-        return [502, 504].includes(status);
+        return (status >= 300 && status < 400) || [502, 504].includes(status);
     }
     return !["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"].includes(e.code);
 }

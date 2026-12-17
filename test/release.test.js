@@ -68,6 +68,11 @@ function startVault(scenario) {
             if (sc.dropCreate) {
                 return req.socket.destroy()
             }
+            if (sc.cutCreate) {
+                const body = JSON.stringify({ data: { task_uuid: "task-1" } })
+                res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) })
+                return res.write(body.slice(0, 10), () => req.socket.destroy())
+            }
             if (sc.createStatus) {
                 return reply(res, sc.createStatus, { errors: [sc.createError || "internal error"] })
             }
@@ -196,8 +201,8 @@ test("fails when the task has failed", { timeout: 30000 }, async () => {
     assert.match(result.stdout, /trdl task task-1 has failed: task reason/)
 })
 
-for (const [status, error] of [[502, "internal error"], [504, "internal error"], [503, "upstream connect error"], [503, "upstream reset; node is not active"], [502, "busy"]]) {
-    test(`does not create the task again after a gateway error ${status} "${error}"`, { timeout: 30000 }, async () => {
+for (const [status, error] of [[502, "internal error"], [504, "internal error"], [503, "upstream connect error"], [503, "upstream reset; node is not active"], [502, "busy"], [307, "internal error"]]) {
+    test(`does not create the task again after a ${status} response "${error}"`, { timeout: 30000 }, async () => {
         const vault = await startVault({ createStatus: status, createError: error })
         const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
         vault.close()
@@ -227,5 +232,27 @@ for (const error of ["Vault is sealed", "node is not active", "no active Vault i
         assert.equal(result.code, 1, result.stdout)
         assert.match(result.stdout, /operation failed and retry is disabled/)
         assert.doesNotMatch(result.stdout, /the task may have been created/)
+    })
+}
+
+test("does not create the task again when the create response is cut off", { timeout: 30000 }, async () => {
+    const vault = await startVault({ cutCreate: true })
+    const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /the task may have been created/)
+    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
+})
+
+for (const status of ["FAILED", "CANCELED"]) {
+    test(`starts a ${status} task again after a minute when retry is enabled`, { timeout: 30000 }, async () => {
+        const vault = await startVault({ statuses: ["RUNNING", status] })
+        const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
+        vault.close()
+
+        assert.equal(result.code, null, "the action waits for the restart until the test stops it")
+        assert.match(result.stdout, /Retrying proj\/release in 1 minute/)
+        assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
     })
 }

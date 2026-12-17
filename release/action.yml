@@ -29,8 +29,9 @@ inputs:
     default: "true"
   maxDelay:
     description: |
-      Time in seconds, counted from the start of the action, after which no new retry or wait for a busy server
-      starts; a retry already scheduled still runs. It does not stop a task that keeps running.
+      Time in seconds, counted from the start of the action. A task is started again only if that happens within it;
+      after it no new poll retry or wait for a busy server starts, while one already scheduled still runs.
+      It does not stop a task that keeps running.
       default: 6 hours (equals to github job timeout)
     required: false
     default: "21600"

@@ -92,7 +92,7 @@ with:
 
 Controls whether retries are enabled for failed operations.
 
-- **`true`** (default): Retries failures until `maxDelay` runs out: a failed or canceled task is started again after a minute, and a failed status or log request is repeated every 5 seconds. A create request that may have reached Vault without a usable answer is never repeated, so the task is not started twice. `maxDelay` is counted from the start of the action: after it no new retry or wait starts, while a retry already scheduled still runs. It does not stop a task that keeps running; the default is 6 hours (21600 seconds), which matches the GitHub job timeout.
+- **`true`** (default): Retries failures until `maxDelay` runs out: a failed or canceled task is started again after a minute, and a failed status or log request is repeated every 5 seconds. A create request that may have reached Vault without a usable answer is never repeated, so the task is not started twice. `maxDelay` is counted from the start of the action: a task is started again only if that happens within it, and after it no new poll retry or wait starts, while one already scheduled still runs. It does not stop a task that keeps running; the default is 6 hours (21600 seconds), which matches the GitHub job timeout.
 - **`false`**: No retries. The first failure fails the action.
 
 Waiting while the server is busy with another task is not a retry: it happens in both cases, up to `maxDelay`.
