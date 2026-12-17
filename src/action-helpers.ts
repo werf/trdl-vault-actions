@@ -6,7 +6,7 @@ function parseMaxDelay(value: string): number {
         return 21600
     }
     if (!/^\d+$/.test(value)) {
-        throw new Error(`maxDelay must be a whole number of seconds, got "${value}"`)
+        throw new Error(`maxDelay must be a whole number of seconds (digits only), got "${value}"`)
     }
     return parseInt(value, 10)
 }

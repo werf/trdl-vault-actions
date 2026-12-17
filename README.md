@@ -97,4 +97,4 @@ Controls whether retries are enabled for failed operations.
 
 In both cases a failure to read the log of a finished task is only reported: the task's status decides the result.
 
-Waiting while the server is busy with another task is not a retry: it happens in both cases, up to `maxDelay`. `maxDelay: 0` turns off both retries and this waiting; a value that is not a whole number of seconds fails the action.
+Waiting while the server is busy with another task is not a retry: it happens in both cases, up to `maxDelay`. `maxDelay` takes digits only: `0` turns off both retries and this waiting, an empty value means the default of 21600, and any other value (such as `-1`, `1.5` or `6h`) fails the action.

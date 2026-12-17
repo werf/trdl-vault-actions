@@ -33,7 +33,7 @@ inputs:
       Time in seconds, counted from the start of the action. A task restart is scheduled only if the one-minute delay
       fits within it; after it no new poll retry or wait for a busy server starts, while one already scheduled still runs.
       It does not stop a task that keeps running. `0` turns off retries and waiting for a busy server.
-      A value that is not a whole number of seconds fails the action.
+      Digits only: an empty value means the default, any other value (such as `-1`, `1.5` or `6h`) fails the action.
       default: 6 hours (equals to github job timeout)
     required: false
     default: "21600"
