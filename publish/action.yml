@@ -17,17 +17,17 @@ inputs:
     description: "Specify client token to perform vault requests"
   retry:
     description: |
-      A flag that determines whether retries should be enabled in case of failure. 
-      If set to `true`, the system will retry failed operations with an increasing backoff delay until either the operation succeeds or the maximum delay (`maxDelay`) is reached.
-      If set to `false`, no retries will occur, and the task will immediately fail upon encountering an error.
+      If `true`, failures are retried until `maxDelay` runs out: a failed or canceled task is started again after a minute,
+      and a failed status or log request is repeated every 5 seconds. A create request that may have reached Vault
+      without a usable answer is never repeated, so the task is not started twice.
+      If `false`, the first failure fails the action.
+      Waiting while the server is busy with another task is not a retry and happens in both cases, up to `maxDelay`.
     required: false
     default: "true"
   maxDelay:
     description: |
-      The maximum delay time in seconds to be used for retries (backoff). 
-      If the `retry` flag is set to `true`, this parameter defines the maximum amount of time
-      the task will wait between each retry in case of failure.
-      If the `retry` flag is set to `false`, backoff will not be applied.
+      Time in seconds, counted from the start of the action, after which no retry or wait for a busy server starts.
+      It does not stop a task that keeps running.
       default: 6 hours (equals to github job timeout)
     required: false
     default: "21600"

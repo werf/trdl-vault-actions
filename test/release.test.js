@@ -69,7 +69,7 @@ function startVault(scenario) {
                 return req.socket.destroy()
             }
             if (sc.createStatus) {
-                return reply(res, sc.createStatus, { errors: ["internal error"] })
+                return reply(res, sc.createStatus, { errors: [sc.createError || "internal error"] })
             }
             return reply(res, 200, { data: { task_uuid: "task-1" } })
         }
@@ -196,9 +196,9 @@ test("fails when the task has failed", { timeout: 30000 }, async () => {
     assert.match(result.stdout, /trdl task task-1 has failed: task reason/)
 })
 
-for (const status of [502, 504]) {
-    test(`does not create the task again after a gateway error ${status}`, { timeout: 30000 }, async () => {
-        const vault = await startVault({ createStatus: status })
+for (const [status, error] of [[502, "internal error"], [504, "internal error"], [503, "upstream connect error"], [502, "busy"]]) {
+    test(`does not create the task again after a gateway error ${status} "${error}"`, { timeout: 30000 }, async () => {
+        const vault = await startVault({ createStatus: status, createError: error })
         const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
         vault.close()
 
@@ -216,4 +216,14 @@ test("logs in with AppRole before every request", { timeout: 30000 }, async () =
     assert.equal(result.code, 0, result.stdout)
     const logins = vault.requests.filter((r) => r.url == "/v1/auth/approle/login").length
     assert.equal(logins, vault.requests.length - logins)
+})
+
+test("treats a sealed Vault as a failure that did not create the task", { timeout: 30000 }, async () => {
+    const vault = await startVault({ createStatus: 503, createError: "Vault is sealed" })
+    const result = await runRelease(vault.url)
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /operation failed and retry is disabled/)
+    assert.doesNotMatch(result.stdout, /the task may have been created/)
 })
