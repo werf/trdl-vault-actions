@@ -295,6 +295,17 @@ test("watches a running task to the end with maxDelay 0", { timeout: 30000 }, as
 
     assert.equal(result.code, 0, result.stdout)
     assert.deepEqual(taskLines(result.stdout), ["[task-1] line 1", "[task-1] line 2"])
+    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/task/task-1").length, 3)
+})
+
+test("does not repeat a failed poll with maxDelay 0", { timeout: 30000 }, async () => {
+    const vault = await startVault({ failingStatusRequests: [1] })
+    const result = await runRelease(vault.url, { INPUT_RETRY: "true", INPUT_MAXDELAY: "0" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /stopped watching trdl task task-1 because maxDelay of 0 seconds ran out/)
+    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/task/task-1").length, 1)
 })
 
 for (const maxDelay of ["6h", "-1", "1.5", "+60", "0x3c"]) {
