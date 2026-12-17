@@ -246,7 +246,7 @@ test("does not create the task again when the create response is cut off", { tim
 })
 
 for (const status of ["FAILED", "CANCELED"]) {
-    test(`starts a ${status} task again after a minute when retry is enabled`, { timeout: 30000 }, async () => {
+    test(`schedules a ${status} task to start again in a minute when retry is enabled`, { timeout: 30000 }, async () => {
         const vault = await startVault({ statuses: ["RUNNING", status] })
         const result = await runRelease(vault.url, { INPUT_RETRY: "true" })
         vault.close()
