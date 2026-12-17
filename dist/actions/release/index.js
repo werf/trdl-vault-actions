@@ -41628,9 +41628,18 @@ class TrdlClient {
             while (true) {
                 try {
                     const task = (yield this.vaultClient.read(`${projectName}/task/${taskID}`, yield this.prepareVaultRequestOptions())).data;
-                    // The plugin answers the log request of a queued task with an error.
+                    // The plugin answers the log request of a queued task with an error. The log of a finished task is
+                    // printed on a best-effort basis: its status is already known.
                     if (task.status != "QUEUED") {
-                        cursor = yield this.printTaskLog(projectName, taskID, cursor, taskLogger);
+                        try {
+                            cursor = yield this.printTaskLog(projectName, taskID, cursor, taskLogger);
+                        }
+                        catch (e) {
+                            if (!["SUCCEEDED", "FAILED", "CANCELED"].includes(task.status)) {
+                                throw e;
+                            }
+                            console.error(`[ERROR] Reading the log of trdl task ${taskID}, which has finished as ${task.status}: ${e}`);
+                        }
                     }
                     switch (task.status) {
                         case "SUCCEEDED":

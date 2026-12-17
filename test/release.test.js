@@ -13,7 +13,7 @@ function startServer(handler) {
         let body = ""
         req.on("data", (chunk) => (body += chunk))
         req.on("end", () => {
-            requests.push({ method: req.method, url: req.url, body })
+            requests.push({ method: req.method, url: req.url, body, token: req.headers["x-vault-token"] })
             handler(req, res, body)
         })
     })
@@ -36,6 +36,7 @@ function startVault(scenario) {
         statuses: ["RUNNING", "RUNNING", "SUCCEEDED"],
         chunks: ["line 1\n", "line 2\n"],
         failingStatusRequests: [],
+        failingLogRequests: [],
         ...scenario,
     }
     let statusRequests = 0
@@ -94,6 +95,9 @@ function startVault(scenario) {
                 return reply(res, 400, { errors: ['Task "task-1" in queue'] })
             }
             logRequests++
+            if (sc.failingLogRequests.includes(logRequests)) {
+                return reply(res, 500, { errors: ["internal error"] })
+            }
             const finished = statusRequests >= sc.statuses.length
             const log = Buffer.from(sc.chunks.slice(0, finished ? sc.chunks.length : logRequests).join(""))
             const offset = parseInt(url.searchParams.get("offset"))
@@ -296,5 +300,15 @@ test("publishes with a Vault token", { timeout: 30000 }, async () => {
 
     assert.equal(result.code, 0, result.stdout)
     assert.deepEqual(vault.requests.map((r) => `${r.method} ${r.url.split("?")[0]}`).filter((r) => !r.includes("/task/")), ["POST /v1/proj/publish"])
+    assert.deepEqual([...new Set(vault.requests.map((r) => r.token))], ["static-token"])
     assert.deepEqual(taskLines(result.stdout), ["[task-1] line 1", "[task-1] line 2"])
+})
+
+test("succeeds when the log of a succeeded task cannot be read", { timeout: 30000 }, async () => {
+    const vault = await startVault({ statuses: ["RUNNING", "SUCCEEDED"], failingLogRequests: [2] })
+    const result = await runRelease(vault.url)
+    vault.close()
+
+    assert.equal(result.code, 0, result.stdout)
+    assert.match(result.stdout, /Reading the log of trdl task task-1, which has finished as SUCCEEDED/)
 })
