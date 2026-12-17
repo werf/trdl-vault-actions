@@ -256,3 +256,22 @@ for (const status of ["FAILED", "CANCELED"]) {
         assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
     })
 }
+
+test("stops waiting for a busy server after maxDelay seconds", { timeout: 30000 }, async () => {
+    const vault = await startVault({ busyCreates: 2 })
+    const result = await runRelease(vault.url, { INPUT_MAXDELAY: "1" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /exceeded maximum retry duration of 1 seconds: server is busy/)
+})
+
+test("stops repeating a failed poll after maxDelay seconds", { timeout: 30000 }, async () => {
+    const vault = await startVault({ failingStatusRequests: [1, 2] })
+    const result = await runRelease(vault.url, { INPUT_RETRY: "true", INPUT_MAXDELAY: "1" })
+    vault.close()
+
+    assert.equal(result.code, 1, result.stdout)
+    assert.match(result.stdout, /exceeded maximum retry duration of 1 seconds/)
+    assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
+})
