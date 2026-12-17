@@ -41406,12 +41406,21 @@ var __importStar = (this && this.__importStar) || function (mod) {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.taskLogger = exports.getActionTrdlClientOptions = void 0;
 const core = __importStar(__nccwpck_require__(7484));
+function parseMaxDelay(value) {
+    if (value == "") {
+        return 21600;
+    }
+    if (!/^\d+$/.test(value)) {
+        throw new Error(`maxDelay must be a whole number of seconds (digits only), got "${value}"`);
+    }
+    return parseInt(value, 10);
+}
 function getActionTrdlClientOptions() {
     var opts;
     opts = {
         vaultAddr: core.getInput('vault-addr', { required: true }),
         retry: core.getInput('retry', { required: false }) === 'true',
-        maxDelay: parseInt(core.getInput('maxDelay', { required: false })) || 21600
+        maxDelay: parseMaxDelay(core.getInput('maxDelay', { required: false }))
     };
     var vaultToken = core.getInput('vault-token');
     if (vaultToken != "") {
