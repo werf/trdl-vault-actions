@@ -41628,6 +41628,7 @@ class TrdlClient {
             while (true) {
                 try {
                     const task = (yield this.vaultClient.read(`${projectName}/task/${taskID}`, yield this.prepareVaultRequestOptions())).data;
+                    // The plugin answers the log request of a queued task with an error.
                     if (task.status != "QUEUED") {
                         cursor = yield this.printTaskLog(projectName, taskID, cursor, taskLogger);
                     }
@@ -41643,8 +41644,11 @@ class TrdlClient {
                     }
                 }
                 catch (e) {
-                    if (e instanceof TaskFinishedError || !this.retry || Date.now() >= deadline) {
+                    if (e instanceof TaskFinishedError) {
                         throw e;
+                    }
+                    if (!this.retry || Date.now() >= deadline) {
+                        throw new NonRetryableError(`stopped watching trdl task ${taskID} (${e}): the task may still be running, check it in Vault before running the operation again`);
                     }
                     console.error(`[ERROR] Watching task ${taskID}: ${e}. Will retry in 5sec`);
                     yield this.delay(pollRetryIntervalMs);

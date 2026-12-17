@@ -5,6 +5,7 @@ const path = require("node:path")
 const { spawn } = require("node:child_process")
 
 const releaseBundle = path.join(__dirname, "..", "dist", "actions", "release", "index.js")
+const publishBundle = path.join(__dirname, "..", "dist", "actions", "publish", "index.js")
 
 function startServer(handler) {
     const requests = []
@@ -60,7 +61,7 @@ function startVault(scenario) {
         }
         usedTokens.add(token)
 
-        if (url.pathname == "/v1/proj/release") {
+        if (url.pathname == "/v1/proj/release" || url.pathname == "/v1/proj/publish") {
             if (sc.busyCreates > 0) {
                 sc.busyCreates--
                 return reply(res, 400, { errors: ["busy"] })
@@ -89,6 +90,9 @@ function startVault(scenario) {
         }
 
         if (url.pathname == "/v1/proj/task/task-1/log") {
+            if (sc.statuses[Math.max(Math.min(statusRequests, sc.statuses.length) - 1, 0)] == "QUEUED") {
+                return reply(res, 400, { errors: ['Task "task-1" in queue'] })
+            }
             logRequests++
             const finished = statusRequests >= sc.statuses.length
             const log = Buffer.from(sc.chunks.slice(0, finished ? sc.chunks.length : logRequests).join(""))
@@ -100,7 +104,7 @@ function startVault(scenario) {
     })
 }
 
-function runRelease(vaultAddr, inputs) {
+function runRelease(vaultAddr, inputs, bundle = releaseBundle) {
     const env = {
         PATH: process.env.PATH,
         "INPUT_VAULT-ADDR": vaultAddr,
@@ -113,7 +117,7 @@ function runRelease(vaultAddr, inputs) {
         ...inputs,
     }
     return new Promise((resolve) => {
-        const child = spawn(process.execPath, [releaseBundle], { env, timeout: 20000, killSignal: "SIGKILL" })
+        const child = spawn(process.execPath, [bundle], { env, timeout: 20000, killSignal: "SIGKILL" })
         let stdout = ""
         child.stdout.on("data", (chunk) => (stdout += chunk))
         child.stderr.on("data", (chunk) => (stdout += chunk))
@@ -140,7 +144,7 @@ test("fails instead of hanging when polling the task fails and retry is disabled
     vault.close()
 
     assert.equal(result.code, 1, result.stdout)
-    assert.match(result.stdout, /operation failed and retry is disabled/)
+    assert.match(result.stdout, /stopped watching trdl task task-1 .*: the task may still be running/)
 })
 
 test("keeps watching the same task after a failed poll when retry is enabled", { timeout: 30000 }, async () => {
@@ -272,6 +276,25 @@ test("stops repeating a failed poll after maxDelay seconds", { timeout: 30000 },
     vault.close()
 
     assert.equal(result.code, 1, result.stdout)
-    assert.match(result.stdout, /exceeded maximum retry duration of 1 seconds/)
+    assert.match(result.stdout, /stopped watching trdl task task-1 .*: the task may still be running/)
     assert.equal(vault.requests.filter((r) => r.url == "/v1/proj/release").length, 1)
+})
+
+test("waits for a queued task without reading its log", { timeout: 30000 }, async () => {
+    const vault = await startVault({ statuses: ["QUEUED", "RUNNING", "SUCCEEDED"] })
+    const result = await runRelease(vault.url)
+    vault.close()
+
+    assert.equal(result.code, 0, result.stdout)
+    assert.deepEqual(taskLines(result.stdout), ["[task-1] line 1", "[task-1] line 2"])
+})
+
+test("publishes with a Vault token", { timeout: 30000 }, async () => {
+    const vault = await startVault({})
+    const result = await runRelease(vault.url, { "INPUT_VAULT-AUTH-METHOD": "", "INPUT_VAULT-ROLE-ID": "", "INPUT_VAULT-SECRET-ID": "", "INPUT_VAULT-TOKEN": "static-token" }, publishBundle)
+    vault.close()
+
+    assert.equal(result.code, 0, result.stdout)
+    assert.deepEqual(vault.requests.map((r) => `${r.method} ${r.url.split("?")[0]}`).filter((r) => !r.includes("/task/")), ["POST /v1/proj/publish"])
+    assert.deepEqual(taskLines(result.stdout), ["[task-1] line 1", "[task-1] line 2"])
 })

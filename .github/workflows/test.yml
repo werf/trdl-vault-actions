@@ -23,6 +23,7 @@ jobs:
       - name: Check that dist is built from src
         run: |
           npm run dist
+          git add --intent-to-add dist
           git diff --exit-code dist
 
       - run: npm test
